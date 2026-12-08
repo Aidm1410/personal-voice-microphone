@@ -1,0 +1,5 @@
+include README.md *.ps1
+recursive-include installer *.iss
+recursive-include scripts *.py
+recursive-include tests *.py
+recursive-include licenses *.txt
