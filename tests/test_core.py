@@ -1,6 +1,7 @@
 import sys
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,6 +14,7 @@ from voice_isolation.diagnostics import reference_metrics, si_sdr
 from voice_isolation.dsp import RATE, EchoCanceller, NoiseSuppressor, StreamResampler, VoiceEffect, VoiceOutput, rms
 from voice_isolation.effect_access import EffectAccess, VERIFIER_NAME, create_code
 from voice_isolation.hotkeys import hotkey_bindings
+from voice_isolation.inference import BufferedInference
 from voice_isolation.models import available_profiles, load_profile, save_profile, validate_vectors
 from voice_isolation.settings import VOICE_EFFECTS, VOICE_STYLES, Settings
 from voice_isolation.ui import SoundHistory
@@ -220,6 +222,50 @@ def test_noise_suppression_reduces_steady_noise_and_preserves_a_louder_signal():
     assert rms(output[2 * RATE + 320:]) > 0.9 * rms(voice[2 * RATE + 320:])
 
 
+@pytest.mark.parametrize("rate", (16000, 32000, 44100, 48000))
+@pytest.mark.parametrize("isolation", (False, True))
+def test_noise_suppression_keeps_a_brief_voiced_sound_below_vad_threshold(rate, isolation):
+    length = round(rate * 0.045)
+    time = np.arange(length) / rate
+    voice = (0.012 * np.sin(2 * np.pi * 140 * time) * np.hanning(length)).astype(np.float32)
+    source = np.pad(voice, (rate, rate + (-length) % (rate // 100)))
+    vad = SimpleNamespace(probability=0.0, push=lambda samples: [])
+    model = NoiseSuppressor(rate, vad)
+    output = np.concatenate([model.push(block, isolation=isolation) for block in source.reshape(-1, rate // 100)])
+    start = rate + model.delay
+    minimum = 0.90 if isolation else 0.75
+    assert rms(output[start:start + length]) > minimum * rms(voice)
+
+
+def test_buffered_inference_drops_stale_inputs_and_keeps_latest_on_overload():
+    started, release = Event(), Event()
+
+    def process(block):
+        started.set()
+        release.wait(5)
+        return block, 0.0, 0.0
+
+    separator = SimpleNamespace(budget_ms=10, delay=0, provider="CPU", direct=None, reset=lambda: None, process=process)
+    worker = BufferedInference(separator, 10)
+    block = np.ones(160, dtype=np.float32)
+    try:
+        worker.process(block)
+        assert started.wait(2)
+        for _ in range(worker.inbox.maxsize):
+            worker.process(block)
+        fresh = block * 0.5
+        out, _, _ = worker.process(fresh)
+        assert not out.any()
+        assert worker.queue_full == 1
+        assert worker.deadline_missed > 0
+        epoch, index, pending = worker.inbox.get_nowait()
+        assert (epoch, index) == (worker.epoch, 0)
+        assert pending is fresh and worker.inbox.empty()
+    finally:
+        release.set()
+        worker.close()
+
+
 @pytest.mark.parametrize("requested,supports_exclusive", [(None, True), (True, True), (True, False)])
 def test_virtual_cable_uses_shared_output_by_default_and_allows_exclusive(monkeypatch, requested, supports_exclusive):
     import sounddevice as sd
@@ -264,7 +310,9 @@ def test_previous_shared_audio_default_is_restored_for_existing_config(tmp_path,
     (320, False, False, False), (319, False, False, False), (320, True, False, False), (320, True, True, False),
     (320, False, False, True),
 ])
-def test_audio_delivery_ignores_adc_clock_age_and_restarts_a_stalled_output(monkeypatch, output_frames, filtered, loading, refill):
+def test_audio_delivery_ignores_adc_clock_age_and_restarts_a_stalled_output(
+    monkeypatch, caplog, output_frames, filtered, loading, refill,
+):
     tick = 1.0
     size = 320
     source = np.full((size, 1), 0.125, dtype=np.float32)
@@ -343,6 +391,7 @@ def test_audio_delivery_ignores_adc_clock_age_and_restarts_a_stalled_output(monk
         if refill:
             np.testing.assert_array_equal(refill_packets[0], source)
             assert not np.any(refill_packets[1])
+            assert "очередь выхода опустела 1" in caplog.text
         np.testing.assert_array_equal(outgoing, source * (0.25 if filtered else 1))
         if filtered:
             assert engine.telemetry.attenuation_db == pytest.approx(12.04, abs=0.01)

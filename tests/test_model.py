@@ -144,7 +144,28 @@ def test_wesep_preserves_brief_isolated_vocalizations(real_data):
 
 
 @pytest.mark.parametrize("real_data", ["wesep"], indirect=True)
-def test_noise_suppression_softens_clicks_and_preserves_speech(real_data):
+def test_wesep_isolation_rejects_clicks_and_short_foreign_speech_in_pauses(real_data):
+    folder, _, vectors, owner, other = real_data
+    settings = Settings(compute="CPU", noise_suppression=True, noise_mode="voice")
+    settings.use_preset("Игровой")
+    length = RATE * 16 // 100
+    offset = np.argmax(np.convolve(other ** 2, np.ones(length), mode="valid"))
+    foreign = other[offset:offset + length] * np.hanning(length).astype(np.float32)
+    click = (.24 * np.exp(-np.arange(100) / 17) * np.cos(np.arange(100) * 1.3)).astype(np.float32)
+    source = np.zeros(3 * RATE + len(owner), np.float32)
+    source[RATE:RATE + len(click)] = click
+    source[2 * RATE:2 * RATE + len(foreign)] = foreign
+    source[3 * RATE:] = owner
+
+    result = evaluate(settings, vectors, source, folder=folder).filtered
+    assert rms(result[RATE:RATE + len(click)]) < 0.03 * rms(click)
+    assert rms(result[2 * RATE:2 * RATE + len(foreign)]) < 0.15 * rms(foreign)
+    assert rms(result[3 * RATE:]) > 0.80 * rms(owner)
+
+
+@pytest.mark.parametrize("real_data", ["wesep"], indirect=True)
+@pytest.mark.parametrize("isolation, pause_limit", [(False, 0.18), (True, 0.12)])
+def test_noise_suppression_softens_clicks_and_preserves_speech(real_data, isolation, pause_limit):
     _, _, _, speech, _ = real_data
     noise = np.random.default_rng(42).normal(0, .001, 2 * RATE).astype(np.float32)
     click = (.24 * np.exp(-np.arange(80) / 14) * np.cos(np.arange(80) * 1.3)).astype(np.float32)
@@ -156,10 +177,12 @@ def test_noise_suppression_softens_clicks_and_preserves_speech(real_data):
     def render(samples):
         processor = create_noise_suppressor(RATE)
         assert processor.delay == 7 * RATE // 100
-        return np.concatenate([processor.push(block) for block in samples.reshape(-1, 160)])[processor.delay:]
+        return np.concatenate([
+            processor.push(block, isolation=isolation) for block in samples.reshape(-1, 160)
+        ])[processor.delay:]
 
     filtered = render(source)
-    assert rms(filtered[:2 * RATE]) < 0.18 * rms(noise)
+    assert rms(filtered[:2 * RATE]) < pause_limit * rms(noise)
     assert rms(filtered[2 * RATE:2 * RATE + len(speech)]) > 0.9 * rms(speech)
     offset = 2 * RATE + RATE * 3 // 2 + 40
     section = slice(offset, offset + len(click))

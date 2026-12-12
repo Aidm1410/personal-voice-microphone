@@ -69,6 +69,7 @@ class WeSepSeparator:
         from .models import VAD, model_file, periodic_hann, session, unit, validate_vectors
 
         self.config = config
+        self.isolate_background = config.noise_suppression and config.noise_mode == "voice"
         vectors = validate_vectors(vectors, "wesep")
         self.vectors = np.stack([unit(vector) for vector in vectors])
         self.embedding = np.mean(vectors, axis=0, keepdims=True)
@@ -207,7 +208,8 @@ class WeSepSeparator:
         return output, self.match, self.other
 
     def confirm_direct(self, raw, future):
-        short = len(future) > self.lookahead and isolated_short_sound(self.input_history, raw, future)
+        short = (not self.isolate_background and len(future) > self.lookahead
+                 and isolated_short_sound(self.input_history, raw, future))
         history = np.concatenate((self.input_history, raw))
         audio = np.concatenate((history, future))[-DIRECT_CONTEXT_SAMPLES:]
         self.input_history = history[-DIRECT_CONTEXT_SAMPLES:]
@@ -229,7 +231,7 @@ class WeSepSeparator:
         if max(previous_activity, activity) < 0.10 and not confident_speech and max(
             self.input_vad.push(future, preview=True), default=0.0
         ) < 0.10:
-            return True
+            return not self.isolate_background
 
         if np.any(overlap >= 0.28):
             return False
@@ -255,6 +257,8 @@ class WeSepSeparator:
         threshold = self.threshold
         self.match = float(np.clip(cosine / threshold, 0, 1)) ** 4
         floor = 1 - config.suppression / 100
+        if self.isolate_background:
+            floor = min(floor, 0.008)
         gain = floor + (1 - floor) * self.match
         if cosine >= threshold * 0.6 and gain < self.previous_gain:
             gain += (self.previous_gain - gain) * np.exp(-1000 * self.hop / RATE / config.hold_ms)

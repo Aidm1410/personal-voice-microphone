@@ -25,6 +25,8 @@ class BufferedInference:
         self.direct = None
         self.failure = None
         self.missed = 0
+        self.queue_full = 0
+        self.deadline_missed = 0
         if prepare is None:
             self.ready.set()
         self.worker = Thread(name="windowed-separator", target=self.work, args=(prepare,), daemon=True)
@@ -35,6 +37,11 @@ class BufferedInference:
         self.index = 0
         self.pending = None
         self.direct = None
+        while True:
+            try:
+                self.inbox.get_nowait()
+            except Empty:
+                break
 
     def close(self):
         self.cancel.set()
@@ -80,6 +87,9 @@ class BufferedInference:
         except Full:
             self.reset()
             self.missed += 1
+            self.queue_full += 1
+            self.inbox.put_nowait((self.epoch, self.index, block))
+            self.index += 1
             return np.zeros_like(block), 0.0, 0.0
         desired = self.index - self.blocks
         self.index += 1
@@ -95,4 +105,5 @@ class BufferedInference:
             return audio, owner, foreign
         if desired >= 0:
             self.missed += 1
+            self.deadline_missed += 1
         return np.zeros_like(block), 0.0, 0.0

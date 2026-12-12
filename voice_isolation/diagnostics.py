@@ -54,7 +54,7 @@ def evaluate(settings, vectors, raw, target=None, interference=None, folder=None
         block, _, _ = separator.process(np.clip(chunk, -1, 1))
         rendered = voice_output.apply(block, chunk, getattr(separator, "direct", None))
         if noise:
-            rendered = noise.push(rendered)
+            rendered = noise.push(rendered, isolation=settings.noise_mode == "voice")
         rendered = effect_output.apply(rendered, settings.effect, settings.pitch_shift, settings.effect_strength)
         out[offset:offset + size] = np.clip(rendered * (settings.volume / 100), -1, 1)
         timing.append(time.perf_counter() - tick)

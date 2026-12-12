@@ -38,6 +38,7 @@ VOICE_EFFECT_GROUPS = (
 VOICE_EFFECTS = {key: label for _, group in VOICE_EFFECT_GROUPS for key, label in group.items()}
 HOTKEY_ACTIONS = {"filter": "Переключить фильтрацию", "overlay": "Показать или скрыть панель звука", "next": "Следующий эффект", **VOICE_EFFECTS}
 DEFAULT_HOTKEYS = {"filter": "Ctrl+Alt+F8", "overlay": "Alt+T", "next": "Ctrl+Alt+F9", "off": "Ctrl+Alt+F10"}
+NOISE_MODES = {"standard": "Мягкий", "voice": "Изоляция голоса"}
 
 PRESETS = {
     "Экономичный": dict(block_ms=30, queue_blocks=4, hold_ms=80, threads=1, threshold=36, suppression=96),
@@ -76,6 +77,7 @@ class Settings:
     volume: int = 100
     echo: bool = False
     noise_suppression: bool = False
+    noise_mode: str = "standard"
     bypass: bool = True
     cable_exclusive_opt_in: bool = False
     start_tray: bool = False
@@ -118,6 +120,7 @@ class Settings:
         for name, valid in {
             "theme": ("Тёмная", "Светлая"), "preset": PRESETS, "compute": ("Авто", "CPU", "GPU"), "effect": VOICE_EFFECTS,
             "model": ("wesep", "int8", "fp32"), "sample_rate": (16000, 32000, 44100, 48000), "block_ms": (10, 20, 30, 40),
+            "noise_mode": NOISE_MODES,
         }.items():
             if getattr(out, name) not in valid:
                 setattr(out, name, getattr(cls(), name))

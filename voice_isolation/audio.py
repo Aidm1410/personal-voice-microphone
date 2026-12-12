@@ -2,14 +2,14 @@ import ctypes
 import logging
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 
 import numpy as np
 import sounddevice as sd
 
-from .dsp import HOP, RATE, EchoCanceller, StreamResampler, VoiceEffect, VoiceOutput, dbfs, resample
+from .dsp import RATE, EchoCanceller, StreamResampler, VoiceEffect, VoiceOutput, dbfs, resample
 from .inference import BufferedInference
 from .models import create_noise_suppressor, create_separator, load_profile
 
@@ -232,6 +232,7 @@ class AudioEngine:
         self._mode = (0, False, False, False)
         self._voice_controls = ("off", 0, 100)
         self.noise_suppression = False
+        self.noise_mode = "standard"
         self._monitor_request = (0, None)
         self._monitor = None
         self._wesep_runtimes = OrderedDict()
@@ -297,6 +298,7 @@ class AudioEngine:
         self._stop.clear()
         self._reconnect.clear()
         self.noise_suppression = settings.noise_suppression
+        self.noise_mode = settings.noise_mode
         self.telemetry = Telemetry("Подключение аудиоустройств", "loading")
         self._thread = threading.Thread(target=self._run, args=(replace(settings),), name="audio-inference", daemon=True)
         self._thread.start()
@@ -380,14 +382,13 @@ class AudioEngine:
         references = deque(maxlen=config.queue_blocks + 10)
         input_ready = threading.Event()
         sequence = 0
-        xruns = 0
+        losses = Counter()
         latency = None
         output_started = False
         refilling = False
         last_capture = last_output = last_delivery = time.perf_counter()
-        stats_time = last_delivery
-        last_report = last_delivery - 30
-        previous_xruns = previous_missed = 0
+        report_time = last_delivery
+        reported_losses = Counter()
         delivery_epoch = -1
         max_age = max(0.095, config.block_ms * (config.queue_blocks + 2) / 1000)
         down = StreamResampler(rate, RATE)
@@ -405,18 +406,36 @@ class AudioEngine:
         if separator:
             separator.reset()
 
+        def report_losses(tick, *, final=False):
+            nonlocal report_time, reported_losses
+            elapsed = tick - report_time
+            if not final and elapsed < 15:
+                return
+            snapshot = losses.copy()
+            delta = snapshot - reported_losses
+            if delta:
+                details = ", ".join(f"{cause} {count}" for cause, count in delta.most_common())
+                LOG.warning("Пропуски аудиоблоков: +%d за %.1f с, всего за поток %d (%s)",
+                            delta.total(), elapsed, snapshot.total(), details)
+            report_time, reported_losses = tick, snapshot
+
         def capture(data, frames, timing, status):
-            nonlocal sequence, xruns, last_capture
+            nonlocal sequence, last_capture
             now = time.perf_counter()
             last_capture = now
             stamp = adc_clock(now, timing, config.block_ms / 1000)
-            if frames != size or len(incoming) == incoming.maxlen or status.input_overflow:
-                xruns += 1
+            if frames != size:
+                losses["размер входного блока"] += 1
                 sequence += 1
-            if frames == size:
-                incoming.append((sequence, now, stamp, mono(data), self._mode[0]))
+                return
+            if status.input_overflow:
+                losses["переполнение WASAPI на входе"] += 1
                 sequence += 1
-                input_ready.set()
+            elif len(incoming) == incoming.maxlen:
+                losses["очередь входа заполнена"] += 1
+            incoming.append((sequence, now, stamp, mono(data), self._mode[0]))
+            sequence += 1
+            input_ready.set()
 
         def capture_reference(data, frames, timing, status):
             if frames == size and not status.input_overflow:
@@ -424,38 +443,48 @@ class AudioEngine:
                 references.append((stamp, mono(data)))
 
         def play(out, frames, timing, status):
-            nonlocal xruns, latency, last_output, last_delivery, output_started, refilling
+            nonlocal latency, last_output, last_delivery, output_started, refilling
             now = time.perf_counter()
             last_output = now
             out.fill(0)
             current = self._mode
             if self._stop.is_set() or self._reconnect.is_set() or current[2] or not (current[1] or current[3]):
                 return
+            if frames != size:
+                losses["размер выходного блока"] += 1
+                return
+            if status.output_underflow:
+                losses["нехватка данных WASAPI на выходе"] += 1
             if refilling and len(outgoing) < 2:
-                xruns += 1
+                losses["выход пополняет очередь"] += 1
                 return
             try:
                 packet = outgoing.popleft()
             except IndexError:
                 packet = None
-            if frames != size or status.output_underflow or (packet is None and output_started):
-                xruns += 1
             if packet is None:
+                if output_started and not status.output_underflow:
+                    losses["очередь выхода опустела"] += 1
                 refilling = output_started
                 return
             refilling = False
             revision, received, stamp, block, effect_delay = packet
-            if revision == current[0] and current == self._mode and frames == size and now - received < max_age:
-                out[:] = block[:, None]
-                last_delivery = now
-                monitor.relay(revision, block)
-                output_started = True
-                dac = timing.outputBufferDacTime - timing.currentTime
-                total = (now + max(0, dac) - stamp) * 1000 + effect_delay
-                latency = total if latency is None else 0.85 * latency + 0.15 * total
+            if revision != current[0] or current != self._mode:
+                return
+            if now - received >= max_age:
+                losses["блок устарел на выходе"] += 1
+                return
+            out[:] = block[:, None]
+            last_delivery = now
+            monitor.relay(revision, block)
+            output_started = True
+            dac = timing.outputBufferDacTime - timing.currentTime
+            total = (now + max(0, dac) - stamp) * 1000 + effect_delay
+            latency = total if latency is None else 0.85 * latency + 0.15 * total
 
         from contextlib import ExitStack
         with ExitStack() as streams:
+            streams.callback(lambda: report_losses(time.perf_counter(), final=True))
             monitor = OutputMonitor(self, available, default_output, rate, size)
             microphone = streams.enter_context(sd.InputStream(callback=capture, **stream_options(mic, rate, size, min(2, mic.inputs))))
             output, exclusive = open_cable_output(streams, cable, rate, size, play, config.cable_exclusive_opt_in)
@@ -466,8 +495,10 @@ class AudioEngine:
             previous_sequence = None
             while not (self._stop.is_set() or self._reconnect.is_set()):
                 tick = time.perf_counter()
+                report_losses(tick)
                 if tick - min(last_capture, last_output) > 1.4:
-                    raise AudioDisconnected("Поток прерван")
+                    endpoint = mic.name if last_capture <= last_output else cable.name
+                    raise AudioDisconnected(f"Нет вызовов аудиодрайвера: {endpoint}")
                 active_epoch, filtered, muted, bypass = self._mode
                 if delivery_epoch != active_epoch:
                     delivery_epoch, last_delivery = active_epoch, tick
@@ -483,8 +514,10 @@ class AudioEngine:
                 mode = self._mode
                 current, enabled, muted, bypass = mode
                 # The driver clock estimates latency. Queue expiry uses the callback arrival time.
-                if current != epoch or time.perf_counter() - received >= max_age:
-                    xruns += 1
+                if current != epoch:
+                    continue
+                if time.perf_counter() - received >= max_age:
+                    losses["блок устарел на входе"] += 1
                     continue
                 if enabled and not muted:
                     if separator is None and ready_separator is not None:
@@ -502,20 +535,22 @@ class AudioEngine:
                             callback=capture_reference, **stream_options(reference, rate, size, min(2, reference.inputs)),
                         ))
                         processed_epoch = -1
-                if processed_epoch != current or (previous_sequence is not None and serial != previous_sequence + 1):
+                mode_changed = processed_epoch != current
+                if mode_changed or (previous_sequence is not None and serial != previous_sequence + 1):
                     if separator:
                         separator.reset()
                     down = StreamResampler(rate, RATE)
                     voice_output = VoiceOutput(rate, model_delay, down.delay)
                     effect_output = VoiceEffect(rate)
-                    noise = None
                     if reference:
                         aec = EchoCanceller(internal_size)
                         down_ref = StreamResampler(rate, RATE)
-                    outgoing.clear()
-                    latency = None
-                    output_started = False
-                    refilling = False
+                    if mode_changed:
+                        noise = None
+                        outgoing.clear()
+                        latency = None
+                        output_started = False
+                        refilling = False
                     last_owner = 0.0
                     processed_epoch = current
                     attenuation = None
@@ -540,6 +575,8 @@ class AudioEngine:
                     if aec:
                         ref = nearest_reference(references, stamp, config.block_ms / 1000)
                         block = aec.push(block, down_ref.push(ref if ref is not None else np.zeros_like(raw)), last_owner < 0.25)
+                    if isinstance(separator, BufferedInference):
+                        separator.model.isolate_background = self.noise_suppression and self.noise_mode == "voice"
                     block, owner, other = separator.process(np.clip(block, -1, 1, out=block))
                     last_owner = owner
                     direct = None if aec else getattr(separator, "direct", None)
@@ -556,7 +593,7 @@ class AudioEngine:
                     processing_delay = 0.0
                     if state != "loading":
                         if noise:
-                            cleaned = noise.push(cleaned)
+                            cleaned = noise.push(cleaned, isolation=self.noise_mode == "voice")
                             processing_delay += 1000 * noise.delay / rate
                         effect, pitch, strength = self._voice_controls
                         if strength == 0:
@@ -569,17 +606,16 @@ class AudioEngine:
                         elif noise or effect != "off" or pitch != 0:
                             cleaned = np.clip(cleaned, -1, 1)
                     if len(outgoing) == outgoing.maxlen:
-                        xruns += 1
+                        losses["очередь выхода заполнена"] += 1
                     outgoing.append((epoch, received, stamp, cleaned, processing_delay))
-                missed = separator.missed if isinstance(separator, BufferedInference) else 0
-                if tick - stats_time >= 1:
-                    hardware, inference = xruns - previous_xruns, missed - previous_missed
-                    if hardware + inference >= max(6, 100 // config.block_ms) and tick - last_report >= 30:
-                        LOG.warning("Пропуски аудиоблоков: поток %d, WeSep %d за %.1f с", hardware, inference, tick - stats_time)
-                        last_report = tick
-                    stats_time, previous_xruns, previous_missed = tick, xruns, missed
+                if isinstance(separator, BufferedInference):
+                    losses["очередь WeSep заполнена"] = separator.queue_full
+                    losses["WeSep не успел к сроку"] = separator.deadline_missed
+                    missed = separator.missed
+                else:
+                    missed = 0
                 self.telemetry = Telemetry(
-                    status, state, dbfs(raw), dbfs(cleaned), owner, other, latency, xruns + missed,
+                    status, state, dbfs(raw), dbfs(cleaned), owner, other, latency, losses.total(),
                     separator.provider if enabled and separator else "",
                     inference_missed=missed, attenuation_db=attenuation if state == "on" else None,
                     cable_exclusive=exclusive,

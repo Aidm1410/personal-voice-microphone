@@ -8,7 +8,7 @@ from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-    QKeySequenceEdit, QLabel, QLayout, QMessageBox, QPushButton, QProgressBar, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QKeySequenceEdit, QLabel, QLayout, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .audio import listen, record
@@ -16,7 +16,7 @@ from .diagnostics import cable_delay, evaluate, read_audio
 from .icons import OverlayIcon
 from .models import Enrollment, load_profile, save_profile
 from .platform_windows import DRIVER_URL, autostart_enabled, set_autostart, sound_settings
-from .settings import DEFAULT_HOTKEYS, HOTKEY_ACTIONS, PRESETS
+from .settings import DEFAULT_HOTKEYS, HOTKEY_ACTIONS, NOISE_MODES, PRESETS
 
 LOG = logging.getLogger(__name__)
 
@@ -461,6 +461,12 @@ class SettingsDialog(QDialog):
         self.add_spin("volume", "Громкость выхода, %", 0, 150)
         self.add_check("echo", "Эхоподавление с опорным входом")
         self.add_check("noise_suppression", "Шумоподавление")
+        noise_selector = QComboBox()
+        for mode, name in NOISE_MODES.items():
+            noise_selector.addItem(name, mode)
+        noise_selector.setCurrentIndex(noise_selector.findData(self.config.noise_mode))
+        self.widgets["noise_mode"] = noise_selector
+        self.form.addRow("Режим шумоподавления", noise_selector)
         ref = self.add_combo("reference", "Опорный сигнал динамиков", ["", *references])
         if self.config.reference and ref.currentText() != self.config.reference:
             ref.addItem(self.config.reference)
@@ -535,7 +541,7 @@ class SettingsDialog(QDialog):
     def save(self):
         for key, widget in self.widgets.items():
             if isinstance(widget, QComboBox):
-                raw = widget.currentData() if key == "model" else widget.currentText()
+                raw = widget.currentData() if key in ("model", "noise_mode") else widget.currentText()
                 value = int(raw) if isinstance(getattr(self.config, key), int) else raw
             else:
                 value = widget.value() if isinstance(widget, QSpinBox) else widget.isChecked()

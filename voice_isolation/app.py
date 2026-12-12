@@ -28,7 +28,7 @@ from .platform_windows import (
     WM_HOTKEY, EffectHotkeys, GpuStats, autostart_enabled, driver_error, set_autostart,
     set_taskbar_identity,
 )
-from .settings import APP_NAME, DATA, HOTKEY_ACTIONS, PRESETS, VOICE_EFFECT_GROUPS, VOICE_EFFECTS, Settings, configure_logging
+from .settings import APP_NAME, DATA, HOTKEY_ACTIONS, NOISE_MODES, PRESETS, VOICE_EFFECT_GROUPS, VOICE_EFFECTS, Settings, configure_logging
 from .ui import EnrollmentDialog, Job, SettingsDialog, SoundOverlay, TestDialog, apply_theme, card, driver_dialog, label
 
 LOG = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class Window(QMainWindow):
         self.mute_button = self.button(state_row, "Отключить микрофон", self.toggle_mute)
         self.noise_button = QPushButton("Шумоподавление")
         self.noise_button.setCheckable(True)
-        self.noise_button.setToolTip("Приглушает фоновый шум и посторонние звуки между фразами")
+        self.update_noise_tooltip()
         self.noise_button.clicked.connect(self.set_noise_suppression)
         state_row.addWidget(self.noise_button)
         self.filter_button = self.button(state_row, "Включить фильтрацию", self.toggle_filter, primary=True)
@@ -226,7 +226,7 @@ class Window(QMainWindow):
             grid.addWidget(stat, i // 2 * 2 + 1, i % 2)
             self.stats.append(stat)
         stats_layout.addLayout(grid)
-        self.dropouts = label("Пропуски блоков  0", "muted")
+        self.dropouts = label("Пропуски за поток  0", "muted")
         stats_layout.addWidget(self.dropouts)
         dashboard.addWidget(stats, 2)
         layout.addLayout(dashboard)
@@ -313,6 +313,11 @@ class Window(QMainWindow):
         self.engine.noise_suppression = enabled
         self.apply_mode()
         self.save_settings()
+
+    def update_noise_tooltip(self):
+        name = NOISE_MODES[self.config.noise_mode]
+        self.noise_button.setText(name if self.config.noise_mode == "voice" else "Шумоподавление")
+        self.noise_button.setToolTip(f"Режим «{name}». Сменить режим можно в настройках звука.")
 
     def update_voice_sliders(self):
         self.pitch_value.setValue(self.config.pitch_shift)
@@ -757,7 +762,7 @@ class Window(QMainWindow):
         else:
             self.delay_label.setText("Задержка до кабеля")
             self.stats[0].setText(f"{value:.0f} мс" if value is not None else "—")
-        self.dropouts.setText(f"Пропуски блоков  {state.xruns}")
+        self.dropouts.setText(f"Пропуски за поток  {state.xruns}")
         self.sound_overlay.update_stats(state)
 
     def update_resources(self):
@@ -782,6 +787,8 @@ class Window(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             previous = self.config
             self.config = dialog.config
+            self.engine.noise_mode = self.config.noise_mode
+            self.update_noise_tooltip()
             apply_theme(QApplication.instance(), self.config.theme)
             self.status_override = ""
             if self.config.audio_changed(previous):

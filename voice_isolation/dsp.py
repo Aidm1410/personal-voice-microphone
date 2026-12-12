@@ -71,7 +71,7 @@ class StreamResampler:
 
 
 class NoiseSuppressor:
-    """Reduce stationary background noise with overlapping 20 ms frames."""
+    """Reduce background noise while protecting short voiced sounds."""
 
     def __init__(self, rate, vad=None):
         self.delay = self.hop = rate // 100
@@ -82,27 +82,47 @@ class NoiseSuppressor:
         self.vad = vad
         if vad is not None:
             self.speech_input = StreamResampler(rate, RATE)
+            self.speech_history = np.zeros(HOP, np.float32)
             self.lookahead = SampleDelay(6 * self.hop, np.float32)
             self.delay += 6 * self.hop
             self.speech_hold = 0
-            self.gate = 0.1
+            self.voiced_hold = 0
+            self.gate = 0.28
             self.transients = (0.0, 0.0, 0.0)
             self.attack = np.exp(-np.arange(1, self.hop + 1) / (0.008 * rate)).astype(np.float32)
             self.release = np.exp(-np.arange(1, self.hop + 1) / (0.025 * rate)).astype(np.float32)
 
-    def push(self, samples):
+    def push(self, samples, *, isolation=False):
         output = np.empty_like(samples)
         for dry, wet in zip(samples.reshape(-1, self.hop), output.reshape(-1, self.hop)):
             frame = np.concatenate((self.head, dry))
             self.head[:] = dry
+            speech_protected = False
+            if self.vad is not None:
+                speech_chunk = self.speech_input.push(dry)
+                self.vad.push(speech_chunk)
+                speech_frame = np.concatenate((self.speech_history, speech_chunk))
+                self.speech_history[:] = speech_chunk
+                speech = self.vad.probability >= (0.15 if isolation else 0.22)
+                self.speech_hold = (24 if isolation else 18) if speech else max(0, self.speech_hold - 1)
+                voiced = not self.speech_hold and self.is_short_voice(speech_frame)
+                self.voiced_hold = 13 if voiced else max(0, self.voiced_hold - 1)
+                speech_protected = bool(self.speech_hold or self.voiced_hold)
             spectrum = fft.rfft(frame * self.window)
             power = np.abs(spectrum) ** 2
             background = np.minimum(power, 2 * uniform_filter1d(power, size=9))
             if self.noise is None:
                 self.noise = np.maximum(0.35 * background, 1e-9)
-            adaptation = np.where(background < self.noise, 0.06, 0.025)
+            subtraction, floor, rising = 1.8, 0.25, 0.025
+            if isolation and self.vad is not None:
+                # Keep the noise estimate from absorbing quiet speech and its trailing consonants.
+                if speech_protected:
+                    subtraction, floor, rising = 1.2, 0.45, 0.006
+                else:
+                    subtraction, floor, rising = 2.4, 0.25, 0.05
+            adaptation = np.where(background < self.noise, 0.06, rising)
             self.noise += adaptation * (np.minimum(background, 3 * self.noise) - self.noise)
-            gain = np.clip(1 - 1.8 * self.noise / np.maximum(power, 1e-9), 0.25, 1.0)
+            gain = np.clip(1 - subtraction * self.noise / np.maximum(power, 1e-9), floor, 1.0)
             rendered = fft.irfft(spectrum * gain, n=len(frame)) * self.window
             wet[:] = self.tail + rendered[:self.hop]
             self.tail[:] = rendered[self.hop:]
@@ -111,16 +131,26 @@ class NoiseSuppressor:
                 roughness = rms(np.diff(frame[self.hop - 1:]))
                 earlier, previous, crest = self.transients
                 if crest > 4 and previous > max(0.004, 3 * earlier, 3 * roughness):
-                    wet *= 0.6
+                    wet *= 0.45 if isolation and not speech_protected else 0.6
                 self.transients = (previous, roughness, float(np.max(np.abs(dry))) / max(1e-6, rms(dry)))
-                speech = max(self.vad.push(self.speech_input.push(dry)), default=0.0) >= 0.28
-                self.speech_hold = 10 if speech else max(0, self.speech_hold - 1)
-                target = 1.0 if self.speech_hold else 0.1
+                quiet, brief = (0.16, 0.96) if isolation else (0.28, 0.85)
+                target = 1.0 if self.speech_hold else brief if self.voiced_hold else quiet
                 curve = self.attack if target > self.gate else self.release
                 envelope = target + (self.gate - target) * curve
                 wet[:] = self.lookahead.push(wet) * envelope
                 self.gate = float(envelope[-1])
         return output
+
+    @staticmethod
+    def is_short_voice(frame):
+        # A brief vowel can be periodic before the VAD has seen a full speech frame.
+        if rms(frame) < 0.0015:
+            return False
+        centered = frame - np.mean(frame)
+        correlation = np.correlate(centered, centered, mode="full")[len(centered) - 1:]
+        lags = correlation[RATE // 400 - 1:RATE // 80 + 2]
+        peaks = (lags[1:-1] > lags[:-2]) & (lags[1:-1] >= lags[2:])
+        return bool(np.any(peaks & (lags[1:-1] > 0.40 * correlation[0])))
 
 
 class EchoCanceller:
